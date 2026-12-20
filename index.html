@@ -112,6 +112,17 @@
   .time { background: none; border: 0; color: var(--text); font: inherit; font-size: 34px; font-weight: 300; font-variant-numeric: tabular-nums; padding: 0; width: auto; }
   .time::-webkit-calendar-picker-indicator { display: none; }
 
+  /* Bedside screens: white clock, rest (dim clock / off) */
+  .overlay { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; opacity: 0; pointer-events: none; transition: opacity .6s; touch-action: none; }
+  .overlay.on { opacity: 1; pointer-events: auto; }
+  .overlay.fading { pointer-events: auto; transition: opacity .25s; }
+  #clockScreen { background: #fff; color: #000; }
+  #rest { background: #000; z-index: 101; }
+  .bigTime { font-size: min(24vw, 40vh); font-weight: 500; letter-spacing: -.04em; line-height: 1; font-variant-numeric: tabular-nums; display: flex; align-items: baseline; }
+  .bigTime .ampm { font-size: .2em; font-weight: 600; letter-spacing: .02em; margin-left: .18em; }
+  #dimClock { color: #262626; font-weight: 300; opacity: 0; transition: opacity .8s; }
+  #dimClock.show { opacity: 1; }
+
   footer { margin-top: 34px; text-align: center; color: #5d5a63; font-size: 12px; line-height: 1.6; }
   footer span { color: var(--muted); }
 </style>
@@ -190,6 +201,9 @@
   Project Control &middot; demo build
 </footer>
 
+<div class="overlay" id="clockScreen" aria-hidden="true"><div class="bigTime" id="bigTime"></div></div>
+<div class="overlay" id="rest" aria-hidden="true"><div class="bigTime" id="dimClock"></div></div>
+
 <script>
 // ===== Settings =====
 // true = no hub yet, so nothing is sent. Set to false once this page is served from the Pi.
@@ -215,6 +229,18 @@ const NIGHT_START = 22;   // hand sensor works from 22:00...
 const NIGHT_END = 9;      // ...until 09:00
 const NIGHT_MINUTES = 30; // auto-off
 const WEATHER = { lat: 51.24, lon: -0.57 }; // for the outside temperature
+
+// Bedside screen: open the page with ?bedside on the end of the link.
+//   Controls -> after 1 min with no touches -> white clock.
+//   White clock: tap = controls, draw a circle = rest mode.
+//   Rest mode: very dim clock for 1 min, then off.
+//     swipe down from the top = all lights off + dim clock for 30 s
+//     double tap = night light on/off, hold 0.5 s = back to controls
+//   Picking the Night or All off scene on this screen also starts rest mode.
+// Add &fast to the link to test with short timers (10 s, 6 s, 4 s).
+const params = new URLSearchParams(location.search);
+const BEDSIDE = params.has('bedside');
+const FAST = params.has('fast');
 
 // ===== Helpers =====
 const $ = s => document.querySelector(s);
@@ -367,6 +393,7 @@ document.querySelectorAll('.scene').forEach(btn => btn.addEventListener('click',
   }
   save();
   sendToHub('/scene', { scene: btn.dataset.scene }, 'Scene → ' + btn.textContent.trim());
+  if (BEDSIDE && (btn.dataset.scene === 'night' || btn.dataset.scene === 'off')) setTimeout(toRest, 300);
 }));
 
 // ===== Night light =====
@@ -389,13 +416,14 @@ function renderNight() {
       ? `Hand sensor on until ${pad(NIGHT_END)}:00`
       : `Hand sensor sleeping until ${pad(NIGHT_START)}:00`;
 }
-$('#nightToggle').addEventListener('click', () => {
+function toggleNight() {
   const n = state.night;
   n.on = !n.on;
   n.offAt = n.on ? Date.now() + NIGHT_MINUTES * 60000 : 0;
   renderNight(); save();
   sendToHub('/night', { on: n.on }, 'Night light → ' + (n.on ? 'on' : 'off'));
-});
+}
+$('#nightToggle').addEventListener('click', toggleNight);
 
 // ===== Spotify (placeholder) =====
 const PLAY = '<path d="M8 5v14l11-7z"/>';
@@ -438,6 +466,164 @@ $('#alarmToggle').addEventListener('click', () => {
   sendToHub('/alarm', state.alarm, 'Alarm → ' + (state.alarm.on ? state.alarm.time : 'off'));
 });
 
+// ===== Bedside screen: controls → white clock → rest =====
+const T = FAST
+  ? { clock: 10, restDim: 6, swipeDim: 4 }    // test timings (seconds)
+  : { clock: 60, restDim: 60, swipeDim: 30 }; // real timings (seconds)
+const HOLD_MS = 500;         // hold this long in rest mode to get the controls back
+const DOUBLE_TAP_MS = 500;   // max gap between the two taps
+const TAP_MOVE_PX = 15;      // a finger moving less than this is a tap or hold
+const SWIPE_MIN_PX = 60;     // how far down a swipe must go
+const SWIPE_TOP_ZONE = 0.25; // swipe must start in the top quarter of the screen
+
+const clockEl = $('#clockScreen'), restEl = $('#rest'), dimEl = $('#dimClock');
+let mode = 'controls', lastTouch = Date.now(), dimTimer = 0, fingerDown = false;
+
+function fmt12(d) {
+  const h = d.getHours() % 12 || 12;
+  return `${h}:${pad(d.getMinutes())}<span class="ampm">${d.getHours() < 12 ? 'AM' : 'PM'}</span>`;
+}
+function showOverlay(el) { el.classList.remove('fading'); el.classList.add('on'); }
+function hideOverlay(el) {
+  // Fades out but keeps catching touches until the finger lifts,
+  // so the touch that woke it can't press anything underneath.
+  if (!el.classList.contains('on')) return;
+  el.classList.remove('on');
+  el.classList.add('fading');
+  if (!fingerDown) setTimeout(() => el.classList.remove('fading'), 300);
+}
+
+function toControls() {
+  mode = 'controls';
+  lastTouch = Date.now();
+  clearTimeout(dimTimer);
+  dimEl.classList.remove('show');
+  hideOverlay(clockEl);
+  hideOverlay(restEl);
+  sendToHub('/screen', { on: true }, 'Screen → controls');
+}
+function toClock() {
+  mode = 'clock';
+  clearTimeout(dimTimer);
+  dimEl.classList.remove('show');
+  $('#bigTime').innerHTML = fmt12(new Date());
+  showOverlay(clockEl);
+  hideOverlay(restEl);
+  sendToHub('/screen', { on: true }, 'Screen → clock');
+}
+function toRest() {
+  mode = 'rest';
+  showOverlay(restEl);
+  hideOverlay(clockEl);
+  showDim(T.restDim);
+}
+function showDim(seconds) {
+  dimEl.innerHTML = fmt12(new Date());
+  dimEl.classList.add('show');
+  sendToHub('/screen', { on: true, brightness: 'lowest' }, 'Screen → dim clock');
+  clearTimeout(dimTimer);
+  dimTimer = setTimeout(() => {
+    dimEl.classList.remove('show');
+    if (mode === 'rest') sendToHub('/screen', { on: false }, 'Screen → off'); // the Pi turns the backlight off
+  }, seconds * 1000);
+}
+function allLightsOff() {
+  LIGHTS.forEach(l => { state.lights[l.id].on = false; renderLight(l.id); });
+  state.night.on = false;
+  state.night.offAt = 0;
+  renderNight();
+  save();
+  sendToHub('/all-off', {}, 'All lights → off (incl. night light)');
+}
+
+// Is this finger path a circle? (big enough, roughly round, ends near the start, goes ~all the way round)
+function isCircle(pts) {
+  if (pts.length < 12) return false;
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  const minX = Math.min(...xs), minY = Math.min(...ys);
+  const w = Math.max(...xs) - minX, h = Math.max(...ys) - minY;
+  if (w < 70 || h < 70 || w / h > 2.5 || h / w > 2.5) return false;
+  const a = pts[0], b = pts[pts.length - 1];
+  if (Math.hypot(b.x - a.x, b.y - a.y) > Math.max(w, h) * 0.45) return false;
+  const cx = minX + w / 2, cy = minY + h / 2;
+  let turn = 0;
+  for (let i = 1; i < pts.length; i++) {
+    let d = Math.atan2(pts[i].y - cy, pts[i].x - cx) - Math.atan2(pts[i - 1].y - cy, pts[i - 1].x - cx);
+    if (d > Math.PI) d -= 2 * Math.PI;
+    if (d < -Math.PI) d += 2 * Math.PI;
+    turn += d;
+  }
+  return Math.abs(turn) > Math.PI * 1.6; // at least ~290°
+}
+
+if (BEDSIDE) {
+  document.addEventListener('pointerdown', () => {
+    fingerDown = true;
+    if (mode === 'controls') lastTouch = Date.now();
+  }, true);
+  const lift = () => {
+    fingerDown = false;
+    setTimeout(() => document.querySelectorAll('.overlay.fading').forEach(el => el.classList.remove('fading')), 300);
+  };
+  document.addEventListener('pointerup', lift, true);
+  document.addEventListener('pointercancel', lift, true);
+  document.addEventListener('keydown', () => { if (mode === 'controls') lastTouch = Date.now(); else toControls(); });
+
+  // White clock: tap = controls, circle = rest
+  let pts = null;
+  clockEl.addEventListener('pointerdown', e => { e.preventDefault(); pts = [{ x: e.clientX, y: e.clientY }]; });
+  clockEl.addEventListener('pointermove', e => { if (pts) pts.push({ x: e.clientX, y: e.clientY }); });
+  clockEl.addEventListener('pointerup', () => {
+    if (!pts || mode !== 'clock') { pts = null; return; }
+    const p0 = pts[0];
+    const moved = Math.max(...pts.map(p => Math.hypot(p.x - p0.x, p.y - p0.y)));
+    if (isCircle(pts)) toRest();
+    else if (moved < TAP_MOVE_PX) toControls();
+    pts = null;
+  });
+  clockEl.addEventListener('pointercancel', () => { pts = null; });
+
+  // Rest mode: hold = controls, double tap = night light, swipe down from top = all off + dim clock
+  let r = null, lastTap = 0;
+  restEl.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    r = { x: e.clientX, y: e.clientY, moved: 0, done: false };
+    r.timer = setTimeout(() => {
+      if (r && !r.done && r.moved < TAP_MOVE_PX) { r.done = true; toControls(); }
+    }, HOLD_MS);
+  });
+  restEl.addEventListener('pointermove', e => {
+    if (!r) return;
+    r.moved = Math.max(r.moved, Math.hypot(e.clientX - r.x, e.clientY - r.y));
+    if (r.moved >= TAP_MOVE_PX) clearTimeout(r.timer);
+  });
+  restEl.addEventListener('pointerup', e => {
+    if (!r) return;
+    clearTimeout(r.timer);
+    if (!r.done && mode === 'rest') {
+      const dx = e.clientX - r.x, dy = e.clientY - r.y;
+      if (r.y < innerHeight * SWIPE_TOP_ZONE && dy > SWIPE_MIN_PX && Math.abs(dx) < dy) {
+        allLightsOff();
+        showDim(T.swipeDim);
+      } else if (r.moved < TAP_MOVE_PX) {
+        const now = Date.now();
+        if (now - lastTap < DOUBLE_TAP_MS) { lastTap = 0; toggleNight(); }
+        else lastTap = now; // a single tap does nothing
+      }
+    }
+    r = null;
+  });
+  restEl.addEventListener('pointercancel', () => { if (r) clearTimeout(r.timer); r = null; });
+}
+
+function checkSleep(d) {
+  if (!BEDSIDE) return;
+  if (mode === 'clock') $('#bigTime').innerHTML = fmt12(d);
+  if (dimEl.classList.contains('show')) dimEl.innerHTML = fmt12(d);
+  if (mode === 'rest' && state.alarm.on && fmtTime(d) === state.alarm.time) toClock(); // morning: wake to the clock
+  else if (mode === 'controls' && Date.now() - lastTouch > T.clock * 1000) toClock();
+}
+
 // ===== Clock & outside temperature =====
 function tick() {
   const d = new Date();
@@ -445,6 +631,7 @@ function tick() {
   $('#date').textContent = d.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
   renderNight();
   renderAlarm();
+  checkSleep(d);
 }
 async function loadTemp() {
   try {
